@@ -9210,6 +9210,60 @@ fn pipeline_resume_profile(
     pipeline_resume::PipelineResumeProfile::new(name, parameters)
 }
 
+/// Step ids in the data/ML pipelines whose outputs derive from market data.
+/// If the bars in the DB predate the latest completed market close, every
+/// completed step from the earliest of these onward is stale and must re-run
+/// (the bars step is gap-aware, so the re-run only fetches what is missing).
+const MARKET_DATA_STEP_IDS: &[&str] = &[
+    "universe",
+    "sp500",
+    "bars",
+    "screen",
+    "feed-universe",
+    "features",
+    "labels",
+];
+
+/// Invalidates resume-checkpoint steps whose data predates the latest
+/// completed market close, using ground-truth DB state rather than trusting
+/// the checkpoint's "already completed" markers. Guards against the masked
+/// staleness pattern where a run resumes a pre-close checkpoint after the
+/// close and silently trains on stale bars.
+fn invalidate_resume_steps_on_stale_bars(resume: &mut pipeline_resume::PipelineResume) {
+    let latest_market_close = latest_completed_daily_bar_date();
+    let latest_bar_date: Option<NaiveDate> = match open_db() {
+        Ok(conn) => conn
+            .query_row("SELECT MAX(date) FROM bars", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+            .and_then(|text| NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok()),
+        Err(err) => {
+            eprintln!(
+                "  warning: skipping stale-bar resume check (cannot open DB): {}",
+                err
+            );
+            return;
+        }
+    };
+    match resume.invalidate_data_steps_if_bars_stale(
+        MARKET_DATA_STEP_IDS,
+        latest_bar_date,
+        latest_market_close,
+    ) {
+        Ok(0) => {}
+        Ok(invalidated) => println!(
+            "  Bars predate latest market close {}: re-running {} invalidated step(s)",
+            latest_market_close, invalidated
+        ),
+        Err(err) => eprintln!(
+            "  warning: could not persist stale-step invalidation: {}",
+            err
+        ),
+    }
+}
+
 // Handles the daily CLI action.
 async fn cmd_daily(options: MlRefreshOptions, skip_train: bool) -> anyhow::Result<()> {
     if !skip_train {
@@ -9250,6 +9304,7 @@ async fn cmd_daily(options: MlRefreshOptions, skip_train: bool) -> anyhow::Resul
     println!("  Ridge backend: {}", config::ridge_backend());
 
     let mut resume = pipeline_resume::PipelineResume::open(resume_profile, restart)?;
+    invalidate_resume_steps_on_stale_bars(&mut resume);
 
     macro_rules! run_step {
         ($id:literal, $index:expr, $label:literal, $body:expr) => {{
@@ -9378,6 +9433,7 @@ async fn cmd_ml_pipeline_refresh(
     println!("  Slippage: {:.2} bps round trip", slippage_bps);
 
     let mut resume = pipeline_resume::PipelineResume::open(resume_profile, restart)?;
+    invalidate_resume_steps_on_stale_bars(&mut resume);
 
     let mut skip_steps = config::ml_pipeline_skip_steps();
     // Auto-skip ensemble-sweep when any model training step is skipped:

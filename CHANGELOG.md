@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Fixed masked pipeline staleness on resume: `ml refresh` and `data daily`
+  now invalidate completed data steps (and everything downstream) when the
+  bars in the DB predate the latest completed market close, instead of
+  trusting a pre-close checkpoint's "bars already completed" marker. The
+  bars step re-runs gap-aware, so a resumed run can no longer silently
+  train on stale bars while reporting success.
+
 ## 4.1.0 - 2026-07-17
 
 - Added validated Apple Neural Engine inference for portable LSTM models through Core ML.
